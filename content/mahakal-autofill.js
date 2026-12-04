@@ -392,6 +392,26 @@
       el.removeAttribute('data-mahakal-fill-id');
     }
   }
+  // Native <select> selection via chrome.debugger: arrow keys on a focused
+  // closed <select> produce trusted input/change events, which assigning
+  // .value + new Event('change') can never do (isTrusted === false).
+  async function trustedSelectEl(el, optionIndex) {
+    if (!el || el.disabled) return false;
+    const sel = getUniqueSelector(el);
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'TRUSTED_SELECT', selector: sel, optionIndex });
+      if (!res?.ok) {
+        console.warn('[MahakalAutofill] Trusted select failed:', res?.error || 'unknown');
+        return false;
+      }
+      return true;
+    } catch (err) {
+      console.warn('[MahakalAutofill] Trusted select failed:', err?.message || err);
+      return false;
+    } finally {
+      el.removeAttribute('data-mahakal-fill-id');
+    }
+  }
   // ─────────────────────────────────────────────────────────────────────────
 
   function isCustomCombobox(el) {
@@ -490,6 +510,18 @@
         return true;
       }
       finalVal = matched;
+
+      // Prefer a real (trusted) selection; the synthetic path below stays as
+      // the fallback for when CDP is unavailable (e.g. DevTools attached).
+      const targetIndex = Array.from(el.options || []).findIndex((o) => o.value === matched);
+      if (targetIndex > 0) {
+        const pickedTrusted = await trustedSelectEl(el, targetIndex);
+        await sleep(40);
+        if (pickedTrusted && el.value === matched) {
+          highlightElement(el);
+          return true;
+        }
+      }
     } else if (fieldKey === 'dob') {
       finalVal = formatDateForInput(finalVal, el);
     }

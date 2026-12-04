@@ -59,6 +59,53 @@ function _withCdp(tabId, fn) {
   return run;
 }
 
+// A native <select> can only change through real user input: assigning .value and
+// dispatching a synthetic change leaves isTrusted === false. A focused, closed
+// <select> steps its selection (firing trusted input/change) on ArrowUp/ArrowDown,
+// so walk to the wanted option with key events instead of touching the DOM.
+async function trustedSelect(tabId, selector, optionIndex) {
+  return _withCdp(tabId, async () => {
+    const nodeId = await _cdpNodeId(tabId, selector);
+    await _cdpSend(tabId, 'DOM.scrollIntoViewIfNeeded', { nodeId }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 40)); // let scroll settle
+    await _cdpSend(tabId, 'DOM.focus', { nodeId });
+
+    const { object } = await _cdpSend(tabId, 'DOM.resolveNode', { nodeId });
+    const readState = async () => {
+      const res = await _cdpSend(tabId, 'Runtime.callFunctionOn', {
+        objectId: object.objectId,
+        functionDeclaration: `function () { return { current: this.selectedIndex, value: this.value }; }`,
+        returnByValue: true,
+      });
+      return res?.result?.value ?? null;
+    };
+
+    const press = async (key, vk) => {
+      await _cdpSend(tabId, 'Input.dispatchKeyEvent', {
+        type: 'keyDown', key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
+      });
+      await _cdpSend(tabId, 'Input.dispatchKeyEvent', {
+        type: 'keyUp', key, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+    };
+
+    const target = Number(optionIndex);
+    let state = await readState();
+    if (!state || !Number.isFinite(target) || target < 0) {
+      throw new Error('Select option not found');
+    }
+
+    for (let i = 0; i < 40 && state.current !== target; i++) {
+      const down = state.current < target;
+      await press(down ? 'ArrowDown' : 'ArrowUp', down ? 40 : 38);
+      state = await readState();
+      if (!state) break;
+    }
+    return { value: state?.value ?? null };
+  });
+}
+
 // Resolves a selector to a DOM nodeId (throws when the selector matches nothing).
 async function _cdpNodeId(tabId, selector) {
   const { root } = await _cdpSend(tabId, 'DOM.getDocument');
@@ -1929,6 +1976,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       try {
         await trustedType(tabId, msg.selector, msg.text, { mode: msg.mode });
         sendResponse({ ok: true });
+      } catch (e) {
+        sendResponse({ ok: false, error: e?.message || String(e) });
+      }
+    })();
+    return true;
+  }
+  // ───────────────────────────────────────────────────────────────────────
+
+  // ─── CDP trusted <select> selection (routes through chrome.debugger) ────
+  if (msg.type === 'TRUSTED_SELECT') {
+    (async () => {
+      const tabId = sender?.tab?.id;
+      if (!tabId) return sendResponse({ ok: false, error: 'no_sender_tab' });
+      try {
+        const res = await trustedSelect(tabId, msg.selector, msg.optionIndex);
+        sendResponse({ ok: true, value: res?.value ?? null });
       } catch (e) {
         sendResponse({ ok: false, error: e?.message || String(e) });
       }
