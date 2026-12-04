@@ -1,10 +1,194 @@
 // Mahakal Darshan Autofill — MV3 Service Worker
 import { loadVault, saveVault } from './lib/vault.js';
 
+// ─── CDP trusted-input bridge ─────────────────────────────────────────────
+// HTMLElement.click() yields isTrusted === false, which some Angular listeners
+// ignore. chrome.debugger lets us dispatch real mouse events so isTrusted === true.
+// Used for clicks (slot cards, Continue, selects/radios/dropdown options) and
+// for typing (per-keystroke Input.dispatchKeyEvent = real typist events).
+// Each call attaches and detaches the debugger session for its tab.
+const _cdpChains = new Map(); // tabId -> Promise (serializes attach/detach per tab)
+
+function _cdpSend(tabId, method, params = {}) {
+  return new Promise((resolve, reject) => {
+    chrome.debugger.sendCommand({ tabId }, method, params, (res) => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message));
+      else resolve(res);
+    });
+  });
+}
+
+function _cdpAttach(tabId) {
+  return new Promise((resolve, reject) => {
+    chrome.debugger.attach({ tabId }, '1.3', () => {
+      const err = chrome.runtime.lastError;
+      if (err) reject(new Error(err.message));
+      else resolve();
+    });
+  });
+}
+
+function _cdpDetach(tabId) {
+  return new Promise((resolve) => {
+    chrome.debugger.detach({ tabId }, () => { void chrome.runtime.lastError; resolve(); });
+  });
+}
+
+function _withCdp(tabId, fn) {
+  if (!chrome.debugger) throw new Error('debugger permission unavailable');
+  const prev = _cdpChains.get(tabId) ?? Promise.resolve();
+  const run = prev.catch(() => {}).then(async () => {
+    let didAttach = false;
+    try {
+      await _cdpAttach(tabId);
+      didAttach = true;
+    } catch (e) {
+      // DevTools already attached — can't share the session. Signal caller to fall back.
+      throw new Error(`CDP attach failed: ${e.message}`);
+    }
+    try {
+      await _cdpSend(tabId, 'DOM.enable').catch(() => {});
+      await _cdpSend(tabId, 'Runtime.enable').catch(() => {});
+      return await fn();
+    } finally {
+      if (didAttach) await _cdpDetach(tabId);
+    }
+  });
+  _cdpChains.set(tabId, run.catch(() => {}));
+  return run;
+}
+
+// Resolves a selector to a DOM nodeId (throws when the selector matches nothing).
+async function _cdpNodeId(tabId, selector) {
+  const { root } = await _cdpSend(tabId, 'DOM.getDocument');
+  const { nodeId } = await _cdpSend(tabId, 'DOM.querySelector', {
+    nodeId: root.nodeId, selector,
+  });
+  if (!nodeId) throw new Error('Element not found: ' + selector);
+  return nodeId;
+}
+
+// Resolves the element to viewport-relative centre coords via Runtime.callFunctionOn.
+// (DOM.getBoxModel quads are page-relative on some Chrome builds -> off-by-scroll misses.)
+async function _cdpClickPoint(tabId, selector) {
+  const nodeId = await _cdpNodeId(tabId, selector);
+
+  await _cdpSend(tabId, 'DOM.scrollIntoViewIfNeeded', { nodeId }).catch(() => {});
+  await new Promise((r) => setTimeout(r, 50)); // let scroll settle
+
+  const { object } = await _cdpSend(tabId, 'DOM.resolveNode', { nodeId });
+  const { result } = await _cdpSend(tabId, 'Runtime.callFunctionOn', {
+    objectId: object.objectId,
+    functionDeclaration: `function () {
+      const r = this.getBoundingClientRect();
+      if (!r || r.width === 0 || r.height === 0) return null;
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    }`,
+    returnByValue: true,
+  });
+  return result?.value ?? null;
+}
+
+async function trustedClick(tabId, selector) {
+  return _withCdp(tabId, async () => {
+    const pt = await _cdpClickPoint(tabId, selector);
+    if (!pt) throw new Error('Element not clickable: ' + selector);
+    const { x, y } = pt;
+
+    await _cdpSend(tabId, 'Input.dispatchMouseEvent', {
+      type: 'mouseMoved', x, y, button: 'none', buttons: 0,
+    }).catch(() => {});
+    await _cdpSend(tabId, 'Input.dispatchMouseEvent', {
+      type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1,
+    });
+    await _cdpSend(tabId, 'Input.dispatchMouseEvent', {
+      type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1,
+    });
+    return true;
+  });
+}
+// ─────────────────────────────────────────────────────────────────────────
+
+// ─── CDP trusted typing ──────────────────────────────────────────────────
+// Setting .value / dispatching InputEvent yields isTrusted === false, which
+// Angular's value accessors and material autocomplete ignore. Real key events
+// dispatched through chrome.debugger are trusted, so validation, masks and
+// autocomplete filtering all run exactly as they would for a human typist.
+function _vkFor(ch) {
+  if (/^[0-9]$/.test(ch)) return ch.charCodeAt(0);
+  if (/^[a-z]$/i.test(ch)) return ch.toUpperCase().charCodeAt(0);
+  const map = {
+    ' ': 32, '.': 190, ',': 188, '-': 189, '@': 50, '/': 191,
+    ':': 186, ';': 186, '+': 187, '_': 189, '(': 57, ')': 48,
+  };
+  return map[ch] ?? 0;
+}
+
+async function trustedType(tabId, selector, text, opts = {}) {
+  const value = String(text ?? '');
+  if (!value) return true;
+  return _withCdp(tabId, async () => {
+    const nodeId = await _cdpNodeId(tabId, selector);
+    await _cdpSend(tabId, 'DOM.scrollIntoViewIfNeeded', { nodeId }).catch(() => {});
+    await new Promise((r) => setTimeout(r, 40)); // let scroll settle
+    await _cdpSend(tabId, 'DOM.focus', { nodeId });
+
+    // Replace instead of append: select the current content inside the page
+    // (selection itself needs no events, so this is safe to do from JS).
+    const { object } = await _cdpSend(tabId, 'DOM.resolveNode', { nodeId });
+    if (object?.objectId) {
+      await _cdpSend(tabId, 'Runtime.callFunctionOn', {
+        objectId: object.objectId,
+        functionDeclaration: `function () {
+          try {
+            if (typeof this.select === 'function') { this.select(); }
+            else if (this.isContentEditable) {
+              const range = document.createRange();
+              range.selectNodeContents(this);
+              const sel = window.getSelection();
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+          } catch (_) {}
+        }`,
+      }).catch(() => {});
+    }
+
+    if (opts.mode === 'insertText') {
+      await _cdpSend(tabId, 'Input.insertText', { text: value });
+      return true;
+    }
+
+    for (const ch of value) {
+      const vk = _vkFor(ch);
+      await _cdpSend(tabId, 'Input.dispatchKeyEvent', {
+        type: 'keyDown',
+        key: ch,
+        text: ch,
+        unmodifiedText: ch,
+        windowsVirtualKeyCode: vk,
+        nativeVirtualKeyCode: vk,
+      });
+      await _cdpSend(tabId, 'Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key: ch,
+        windowsVirtualKeyCode: vk,
+        nativeVirtualKeyCode: vk,
+      });
+      // Small gap so Angular's input debounce/validation keeps up per keystroke.
+      await new Promise((r) => setTimeout(r, 12));
+    }
+    return true;
+  });
+}
+// ─────────────────────────────────────────────────────────────────────────
+
 const PORTAL_HOST_PATTERN = /(^|\.)(shrimahakaleshwar\.mp\.gov\.in|mponline\.gov\.in|mahakaleshwar\.mp\.gov\.in)$/i;
 const WATCHER_KEY = 'mahakalAutoWatcherV1';
 const REMINDERS_KEY = 'mahakalAartiRemindersV1';
 const REMINDER_LEAD_MINUTES = 5;
+
 const PORTAL_MODE_URLS = {
   sheeghra_darshan: 'https://www.shrimahakaleshwar.mp.gov.in/services/slot-booking?type=sheeghra-darshan',
   bhasma_aarti: 'https://www.shrimahakaleshwar.mp.gov.in/services/bhasmaarti',
@@ -13,11 +197,13 @@ const PORTAL_MODE_URLS = {
   shayan_aarti: 'https://www.shrimahakaleshwar.mp.gov.in/services/shayan-aarti',
   dharmshala: 'https://www.shrimahakaleshwar.mp.gov.in/services/dharmshala-slot-booking',
 };
+
 const pendingReloadTimers = new Map();
 const tabLoadSeq = new Map();
 const tabEvalGeneration = new Map();
 const autoFilledLoadKeys = new Map();
 const autoFilledBanners = new Map();
+
 let cachedClockSync = { offsetMs: 0, checkedAt: 0, ok: false };
 
 function getEffectiveServerOffsetMs() {
@@ -136,6 +322,7 @@ async function runFillFromVault(tabId, { mode = 'bhasma_aarti', batchIndex = nul
     return { ok: false, error: 'No devotees saved in extension vault yet.' };
   }
   const maxAllowed = getMaxPersonsForMode(mode);
+
   let selected;
   if (typeof batchIndex === 'number' && batchIndex >= 0) {
     selected = devotees.slice(batchIndex * maxAllowed, (batchIndex + 1) * maxAllowed);
@@ -149,6 +336,7 @@ async function runFillFromVault(tabId, { mode = 'bhasma_aarti', batchIndex = nul
   if (selected.length === 0) {
     return { ok: false, error: 'No devotees in selected batch.' };
   }
+
   return injectAndRun(tabId, {
     action: 'FILL_BOOKING_FORM',
     bookingMode: mode,
@@ -349,8 +537,6 @@ async function triggerAartiReminder(mode, { isTest = false } = {}) {
     notifRes = await createDesktopNotification(`${notifId}-b`, baseNotif);
   }
 
-  // Trigger the pulsing reminder widget + chime on any open Mahakaleshwar portal tab.
-  // For manual tests, if no portal tab is open, also preview the widget on the active http(s) tab via activeTab!
   let widgetTabsUpdated = 0;
   try {
     const portalTabs = await chrome.tabs.query({
@@ -498,7 +684,6 @@ async function inspectTabLiveStatus(tabId) {
         }
       }
 
-      // Tatkal Bhasma Aarti renders "Bhasmaarti Booking Quota for ... is now full." inside .alert-success!
       const successAlert = quotaFullAlert && rawSuccess && rawSuccess.toLowerCase().includes('is now full')
         ? ''
         : rawSuccess;
@@ -527,9 +712,11 @@ async function inspectTabLiveStatus(tabId) {
       const hasForm = Array.from(
         document.querySelectorAll('select[formcontrolname="no_of_persons"], .visitor_row, form select, form input:not([type="hidden"])')
       ).some(isVis);
+
       const isReviewScreen = Boolean(
         !hasForm && Array.from(document.querySelectorAll('.box_round.darshan_dtl')).some(isVis)
       );
+
       let isLoggedIn = true;
       try {
         isLoggedIn = Boolean(localStorage.getItem('authToken') || localStorage.getItem('auth_token'));
@@ -567,8 +754,6 @@ function computeSoldOutForDay(mode, status, win = null) {
   if (status.closedWindowAlert) return true;
   if (!isTimedService(mode)) return false;
   const w = win || getWindowStateIst(mode);
-  // Before opening time or during the 2-minute opening rush, NEVER treat static "will be open on ... at 8 AM"
-  // or initial empty-object quota banners as permanently sold out for the day!
   if (w.isBeforeOpen || w.isOpeningRush) return false;
   if (!w.isOpen) return true;
   return Boolean(status.quotaFullAlert);
@@ -745,6 +930,7 @@ async function injectTimerWidget(tabId, cfg) {
   let maxAllowed = getMaxPersonsForMode(cfg.mode || 'bhasma_aarti');
   let selectedCount = 0;
   let initialBatch = -1;
+
   if (cfg.enabled) {
     try {
       const vault = await loadVault();
@@ -812,14 +998,17 @@ async function injectTimerWidget(tabId, cfg) {
     func: (cfg) => {
       const WIDGET_ID = 'mahakal-opening-timer';
       const existing = document.getElementById(WIDGET_ID);
+
       if (window.__mahakalTimerInterval) {
         clearInterval(window.__mahakalTimerInterval);
         window.__mahakalTimerInterval = null;
       }
+
       if (!cfg.enabled) {
         if (existing) existing.remove();
         return;
       }
+
       if (cfg.forceShow || (window.__mahakalWidgetDismissedMode && window.__mahakalWidgetDismissedMode !== cfg.mode)) {
         window.__mahakalWidgetDismissedMode = null;
       }
@@ -837,13 +1026,11 @@ async function injectTimerWidget(tabId, cfg) {
           secsOfDay: ist.getUTCHours() * 3600 + ist.getUTCMinutes() * 60 + ist.getUTCSeconds(),
         };
       };
-
       const fmtClock = (h, m, s) => {
         const ap = h >= 12 ? 'PM' : 'AM';
         const hh = String(h % 12 || 12).padStart(2, '0');
         return `${hh}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')} ${ap} IST`;
       };
-
       const fmtRemaining = (remSec) => {
         const total = Math.max(0, Math.ceil(remSec));
         const hh = Math.floor(total / 3600);
@@ -939,7 +1126,6 @@ async function injectTimerWidget(tabId, cfg) {
           <button id="mkTimerFillBtn" type="button" style="background:#10b981;color:#052e16;border:none;border-radius:7px;padding:5px 11px;font-size:11.5px;font-weight:800;cursor:pointer;">⚡ Auto Fill${fillCountLabel}</button>
         </div>
       `;
-
       if (!existing) document.body.appendChild(widget);
 
       const remBanner = widget.querySelector('#mkReminderBanner');
@@ -985,10 +1171,12 @@ async function injectTimerWidget(tabId, cfg) {
       if (cfg.reminderAlert) {
         playReminderChime();
       }
+
       remDismissBtn?.addEventListener('click', () => {
         reminderDismissed = true;
         if (remBanner) remBanner.style.display = 'none';
       });
+
       remActionBtn?.addEventListener('click', () => {
         if (remSameMode) {
           chkReload.checked = true;
@@ -1002,6 +1190,7 @@ async function injectTimerWidget(tabId, cfg) {
           });
         }
       });
+
       chkReminder?.addEventListener('change', () => {
         chrome.runtime.sendMessage(
           { type: 'SET_AARTI_REMINDER', mode: cfg.mode, enabled: chkReminder.checked },
@@ -1068,6 +1257,7 @@ async function injectTimerWidget(tabId, cfg) {
         updateFillBtnText();
         pushWatcherUpdate(chkReload.checked);
       });
+
       stopBtn.addEventListener('click', () => {
         chkReload.checked = false;
         pushWatcherUpdate(false);
@@ -1075,6 +1265,7 @@ async function injectTimerWidget(tabId, cfg) {
         valEl.textContent = 'Auto-reload paused';
         valEl.style.color = '#fde68a';
       });
+
       reloadBtn.addEventListener('click', () => window.location.reload());
 
       let customFeedback = '';
@@ -1227,6 +1418,7 @@ async function injectTimerWidget(tabId, cfg) {
             }
           }
         }
+
         const driftSec = Math.round((cfg.clockOffsetMs || 0) / 1000);
         const driftWarn = Math.abs(driftSec) >= 2
           ? ` · ⚠ PC ${driftSec > 0 ? `${driftSec}s behind` : `${Math.abs(driftSec)}s ahead`}`
@@ -1234,17 +1426,21 @@ async function injectTimerWidget(tabId, cfg) {
         subEl.textContent = cfg.isTimed
           ? `${fmtClock(now.h, now.m, now.s)} · Opens ${fmtClock(cfg.targetHour, cfg.targetMinute, cfg.targetSecond).replace(' IST', '')}${driftWarn}`
           : `${fmtClock(now.h, now.m, now.s)} · Max ${cfg.maxAllowed} persons`;
+
         if (customFeedback) return;
+
         if (cfg.statusBanner) {
           valEl.textContent = cfg.statusBanner;
           valEl.style.color = cfg.hasForm ? '#6ee7b7' : cfg.retrying ? '#fdba74' : '#ffffff';
           return;
         }
+
         if (cfg.hasForm) {
           valEl.textContent = '● Form Open — Ready to Fill!';
           valEl.style.color = '#6ee7b7';
           return;
         }
+
         if (diff > 0) {
           valEl.textContent = `Opens in ${fmtRemaining(diff)}`;
           valEl.style.color = '#ffffff';
@@ -1262,6 +1458,7 @@ async function injectTimerWidget(tabId, cfg) {
           }
         }
       };
+
       tick();
       window.__mahakalTimerInterval = setInterval(tick, 50);
     },
@@ -1354,9 +1551,9 @@ async function evaluateAndHandleArmedTab(tabId) {
     status = await inspectTabLiveStatus(tabId);
     if (isStale()) return;
   }
+
   const soldOutForDay = computeSoldOutForDay(routeMode, status, win);
   status = { ...status, soldOutForDay };
-
   const latest = await getWatcher();
   if (isStale()) return;
   const stillArmed = Boolean(isArmedHere && latest.armed && latest.tabId === tabId);
@@ -1473,7 +1670,6 @@ async function evaluateAndHandleArmedTab(tabId) {
   }
 
   const shouldRetry = Boolean(latest.autoReload && win.isOpeningRush && !status?.hasForm && !status?.isReviewScreen);
-
   if (shouldRetry) {
     const retryDelayMs = win.isUltraRush ? 600 : win.isCriticalRush ? 1000 : (latest.retryMs || 1800);
     const delayLabel = retryDelayMs < 1000 ? `${retryDelayMs}ms` : `${(retryDelayMs / 1000).toFixed(retryDelayMs % 1000 ? 1 : 0)}s`;
@@ -1505,7 +1701,6 @@ async function evaluateAndHandleArmedTab(tabId) {
         const currTab = await chrome.tabs.get(tabId);
         if (isStale()) return;
         if (isReloadableBookingRoute(currTab?.url)) {
-          // Final safety check: if a slow /bhasmarti_limit_check just opened the form during our wait, DO NOT reload over it!
           const preCheck = await inspectTabLiveStatus(tabId).catch(() => null);
           if (isStale()) return;
           if (preCheck?.hasForm || preCheck?.isReviewScreen) {
@@ -1568,6 +1763,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
       }, 450);
     }
   }
+
   if (changeInfo.url) {
     const nextSeq = (tabLoadSeq.get(tabId) || 0) + 1;
     const urlGen = (tabEvalGeneration.get(tabId) || 0) + 1;
@@ -1590,6 +1786,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     }
     return;
   }
+
   if (changeInfo.status === 'complete') {
     evaluateAndHandleArmedTab(tabId).catch(() => {});
   }
@@ -1601,6 +1798,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   tabEvalGeneration.delete(tabId);
   autoFilledLoadKeys.delete(tabId);
   autoFilledBanners.delete(tabId);
+  _cdpChains.delete(tabId); // release per-tab CDP serialize chain
   const watcher = await getWatcher();
   if (watcher.tabId === tabId) {
     await setWatcher({ armed: false, tabId: null });
@@ -1611,10 +1809,6 @@ chrome.runtime.onUpdateAvailable.addListener((details) => {
   console.log('[MahakalAutofill] Update available:', details?.version);
 });
 
-/**
- * Injects the autofill engine into the active tab on demand (via activeTab + scripting,
- * requiring ZERO broad host_permissions) and executes the requested action.
- */
 async function injectAndRun(tabId, message) {
   await chrome.scripting.executeScript({
     target: { tabId, allFrames: false },
@@ -1623,38 +1817,52 @@ async function injectAndRun(tabId, message) {
   return chrome.tabs.sendMessage(tabId, message);
 }
 
-/**
- * MAIN-world framework-safe input & select dispatcher.
- * Handles React (__reactProps$), AngularJS (angular.element().triggerHandler),
- * jQuery, and standard HTML5/ASP.NET inputs reliably.
- */
 function mainWorldSetField(selector, value, isSelect) {
   try {
     const el = document.querySelector(selector);
     if (!el) return { ok: false, reason: 'not_found' };
-
     el.focus();
 
     if (isSelect && el.tagName === 'SELECT') {
+      const opts = Array.from(el.options || []);
+      const idx = opts.findIndex((o) => o.value === value);
+      if (idx >= 0) {
+        opts[idx].selected = true;
+        el.selectedIndex = idx;
+      }
       el.value = value;
-    } else {
-      const proto = el.tagName === 'TEXTAREA'
-        ? window.HTMLTextAreaElement?.prototype
-        : window.HTMLInputElement?.prototype;
-      const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-      if (setter) setter.call(el, value);
-      else el.value = value;
-    }
-
-    // Standard DOM + Angular 17/19 InputEvent sync
-    try {
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: String(value) }));
-    } catch (_) {
       el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      let insertedNatively = false;
+      const isTextEditable =
+        el.tagName === 'TEXTAREA' ||
+        (el.tagName === 'INPUT' && !/^(date|time|month|week|color|range|checkbox|radio|file)$/i.test(el.type || 'text'));
+      if (isTextEditable && typeof document.execCommand === 'function') {
+        try {
+          if (typeof el.select === 'function') el.select();
+          const ok = document.execCommand('insertText', false, String(value));
+          if (ok && String(el.value) === String(value)) {
+            insertedNatively = true;
+          }
+        } catch (_) {}
+      }
+      if (!insertedNatively) {
+        const proto = el.tagName === 'TEXTAREA'
+          ? window.HTMLTextAreaElement?.prototype
+          : window.HTMLInputElement?.prototype;
+        const setter = proto && Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, value);
+        else el.value = value;
+        try {
+          el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: String(value) }));
+        } catch (_) {
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
     }
-    el.dispatchEvent(new Event('change', { bubbles: true }));
 
-    // React controlled-input sync
     const reactPropsKey = Object.getOwnPropertyNames(el).find((k) => k.startsWith('__reactProps$'));
     if (reactPropsKey && el[reactPropsKey]) {
       const rp = el[reactPropsKey];
@@ -1671,8 +1879,6 @@ function mainWorldSetField(selector, value, isSelect) {
       if (typeof rp.onBlur === 'function') rp.onBlur(synth);
     }
 
-    // AngularJS / jQuery sync ONLY on legacy non-Angular-19 pages (portal-index.html loads jQuery 3.7.1 alongside Angular 19,
-    // so calling jQuery.trigger here on Angular 19 would fire duplicate change events & duplicate /check_aarti_quota API calls!)
     const isModernAngular = Boolean(document.querySelector('app-root, [ng-version]'));
     if (!isModernAngular && window.angular && typeof window.angular.element === 'function') {
       try {
@@ -1689,7 +1895,6 @@ function mainWorldSetField(selector, value, isSelect) {
         window.jQuery(el).trigger('input').trigger('change');
       } catch (_) {}
     }
-
     el.dispatchEvent(new Event('blur', { bubbles: true }));
     return { ok: true, applied: true, valueAfter: el.value };
   } catch (err) {
@@ -1699,6 +1904,38 @@ function mainWorldSetField(selector, value, isSelect) {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return;
+
+  // ─── CDP trusted click (routes through chrome.debugger) ────────────────
+  if (msg.type === 'TRUSTED_CLICK') {
+    (async () => {
+      const tabId = sender?.tab?.id;
+      if (!tabId) return sendResponse({ ok: false, error: 'no_sender_tab' });
+      try {
+        await trustedClick(tabId, msg.selector);
+        sendResponse({ ok: true });
+      } catch (e) {
+        sendResponse({ ok: false, error: e?.message || String(e) });
+      }
+    })();
+    return true;
+  }
+  // ───────────────────────────────────────────────────────────────────────
+
+  // ─── CDP trusted typing (routes through chrome.debugger) ───────────────
+  if (msg.type === 'TRUSTED_TYPE') {
+    (async () => {
+      const tabId = sender?.tab?.id;
+      if (!tabId) return sendResponse({ ok: false, error: 'no_sender_tab' });
+      try {
+        await trustedType(tabId, msg.selector, msg.text, { mode: msg.mode });
+        sendResponse({ ok: true });
+      } catch (e) {
+        sendResponse({ ok: false, error: e?.message || String(e) });
+      }
+    })();
+    return true;
+  }
+  // ───────────────────────────────────────────────────────────────────────
 
   if (msg.type === 'RUN_AUTOFILL_ACTION') {
     (async () => {
@@ -1712,7 +1949,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         try {
           hostname = new URL(urlStr).hostname;
         } catch (_) {}
-
         if (
           !msg.allowAnyPage &&
           hostname &&
@@ -1726,7 +1962,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             error: 'Please open shrimahakaleshwar.mp.gov.in booking form first.',
           });
         }
-
         const result = await injectAndRun(tab.id, msg.payload);
         sendResponse(result || { ok: false, error: 'No response from booking page.' });
       } catch (err) {
@@ -1738,7 +1973,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === 'FETCH_SHEEGHRA_SLOTS') {
     (async () => {
-      const isoDate = String(msg.date || '').trim(); // YYYY-MM-DD
+      const isoDate = String(msg.date || '').trim();
       const slashDate = isoDate.replace(/-/g, '/');
       if (!/^\d{4}\/\d{2}\/\d{2}$/.test(slashDate)) {
         return sendResponse({ ok: false, error: 'Please choose a valid date.' });
@@ -1754,8 +1989,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return sendResponse({ ok: true, date: isoDate, slots: Array.isArray(json?.data) ? json.data : [] });
         }
       } catch (_) {}
-
-      // Fallback: execute fetch from the active shrimahakaleshwar.mp.gov.in tab if strict origin CORS applies
       try {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
         if (tab?.id && /shrimahakaleshwar\.mp\.gov\.in/i.test(tab.url || '')) {
@@ -1773,7 +2006,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (out?.ok) return sendResponse({ ok: true, date: isoDate, slots: out.slots });
         }
       } catch (_) {}
-
       return sendResponse({ ok: false, error: 'Open shrimahakaleshwar.mp.gov.in and click Refresh to load live slots.' });
     })();
     return true;
@@ -1792,7 +2024,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return sendResponse({ ok: true, dates: Array.isArray(json?.data) ? json.data : [] });
         }
       } catch (_) {}
-
       try {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
         if (tab?.id && /shrimahakaleshwar\.mp\.gov\.in/i.test(tab.url || '')) {
@@ -1810,7 +2041,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (out?.ok) return sendResponse({ ok: true, dates: out.dates });
         }
       } catch (_) {}
-
       return sendResponse({ ok: false, dates: [] });
     })();
     return true;
@@ -1834,7 +2064,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           return sendResponse({ ok: true, days: Array.isArray(json?.data) ? json.data : [] });
         }
       } catch (_) {}
-
       try {
         const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
         if (tab?.id && /shrimahakaleshwar\.mp\.gov\.in/i.test(tab.url || '')) {
@@ -1852,7 +2081,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (out?.ok) return sendResponse({ ok: true, days: out.days });
         }
       } catch (_) {}
-
       return sendResponse({ ok: false, days: [] });
     })();
     return true;
@@ -1867,7 +2095,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       const noOfDays = Math.max(1, Math.round((Date.parse(checkOut) - Date.parse(checkIn)) / 86400000));
       const base = 'https://prod-api.mahakal.brainabove.net/public/api/v1';
-
       const fetchPublicJson = async (url) => {
         try {
           const controller = new AbortController();

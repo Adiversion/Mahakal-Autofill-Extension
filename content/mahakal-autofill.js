@@ -2,7 +2,6 @@
 // Designed for shrimahakaleshwar.mp.gov.in (Bhasma Aarti & Shighra / Protocol Darshan)
 // ETHICAL & SAFE: Strictly fills devotee & contact form fields only.
 // NEVER touches CAPTCHA, OTP, or payment/submit buttons.
-
 (() => {
   if (window.__mahakalAutofillLoaded) return;
   window.__mahakalAutofillLoaded = true;
@@ -62,7 +61,6 @@
       labels: [/id\s*proof|upload\s*id|aadhaar|aadhar|document\s*(upload|copy|image|photo)|identity\s*card/i],
       exclude: [],
     },
-
     // Contact / Address fields
     mobile: {
       attrs: [/mobile|mob.?no|phone|contact.?no|whatsapp|tel/i],
@@ -111,16 +109,16 @@
   function isVisible(el) {
     if (!el || el.disabled) return false;
     if (el.type === 'hidden') return false;
-    // Reject any control inside a hidden ancestor container (e.g. Advance Bhasma Aarti's display:none visitor_row)
+
     let anc = el.parentElement;
     while (anc && anc !== document.body) {
       const as = window.getComputedStyle(anc);
       if (as.display === 'none' || as.visibility === 'hidden') return false;
       anc = anc.parentElement;
     }
+
     const style = window.getComputedStyle(el);
     if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-      // Bhasma Aarti photo upload uses <input type="file" hidden accept="image/*"> inside visible .photo-upload-box
       if (el.type === 'file') {
         return Boolean(el.closest('.photo-upload-box, label, .visitor_row, form'));
       }
@@ -140,6 +138,7 @@
       const lbl = document.querySelector(`label[for="${CSS.escape(id)}"]`);
       if (lbl) parts.push(cleanText(lbl.textContent));
     }
+
     const closestLabel = el.closest('label');
     if (closestLabel) parts.push(cleanText(closestLabel.textContent));
 
@@ -151,17 +150,16 @@
         if (refEl) parts.push(cleanText(refEl.textContent));
       }
     }
+
     if (el.getAttribute('placeholder')) parts.push(cleanText(el.getAttribute('placeholder')));
     if (el.getAttribute('title')) parts.push(cleanText(el.getAttribute('title')));
 
-    // Angular Material <mat-form-field> / Bootstrap .form-group floating label lookup
     const matField = el.closest('mat-form-field, .mat-mdc-form-field, .mat-form-field');
     if (matField) {
       const matLbl = matField.querySelector('mat-label, .mdc-floating-label, label');
       if (matLbl) parts.push(cleanText(matLbl.textContent));
     }
 
-    // Check parent wrapper label ONLY when parent wraps a single form control (avoids leaking sibling labels in flat <section>/<form>)
     const parent = el.parentElement;
     if (parent) {
       const siblingControls = parent.querySelectorAll('input:not([type="hidden"]), select, textarea');
@@ -177,7 +175,6 @@
       }
     }
 
-    // Table header match (very common on Indian govt booking tables)
     const td = el.closest('td');
     if (td) {
       const tr = td.closest('tr');
@@ -219,7 +216,6 @@
       if (FIELD_RULES.photoFile.attrs.some((r) => r.test(attrs)) || FIELD_RULES.photoFile.labels.some((r) => r.test(label))) {
         return 'photoFile';
       }
-      // Generic image upload defaults to devotee photo
       return 'photoFile';
     }
 
@@ -232,7 +228,7 @@
       'fatherName', 'dob', 'idType', 'idNumber', 'gender', 'relation', 'age', 'name',
       'mobile', 'email', 'pincode', 'state', 'city', 'country', 'gotra', 'address',
     ];
-    // Pass 1: Explicit attribute match (name / id / ng-model / formcontrolname)
+
     for (const key of order) {
       const rule = FIELD_RULES[key];
       if (rule.exclude.some((r) => r.test(attrs))) continue;
@@ -240,7 +236,7 @@
         return key;
       }
     }
-    // Pass 2: Label / placeholder / table header fallback
+
     for (const key of order) {
       const rule = FIELD_RULES[key];
       if (rule.exclude.some((r) => r.test(combined))) continue;
@@ -248,13 +244,10 @@
         return key;
       }
     }
+
     return null;
   }
 
-  /**
-   * Builds a unique CSS selector so background.js can also dispatch a MAIN-world
-   * framework update when React/AngularJS controls the input.
-   */
   function getUniqueSelector(el) {
     if (el.id && document.querySelectorAll(`#${CSS.escape(el.id)}`).length === 1) {
       return `#${CSS.escape(el.id)}`;
@@ -291,18 +284,18 @@
     };
 
     const opts = Array.from(selectEl.options).filter((o) => o.value !== '' && !/select|choose|--/i.test(o.text));
-    // 1. Exact text or value match
+
     for (const o of opts) {
       if (o.text.trim().toLowerCase() === target || o.value.trim().toLowerCase() === target) return o.value;
     }
-    // 2. Alias match (e.g. "Aadhaar Card" -> "Aadhar" or "UID")
+
     const aliasList = aliases[fieldKey]?.[target] || [target];
     for (const o of opts) {
       const txt = o.text.trim().toLowerCase();
       const val = o.value.trim().toLowerCase();
       if (aliasList.some((a) => txt.includes(a) || val === a)) return o.value;
     }
-    // 3. Substring match
+
     for (const o of opts) {
       const txt = o.text.trim().toLowerCase();
       if (txt.includes(target) || target.includes(txt)) return o.value;
@@ -312,12 +305,12 @@
 
   function formatDateForInput(isoDob, el) {
     if (!isoDob) return '';
-    if (el.type === 'date') return isoDob; // YYYY-MM-DD
+    if (el.type === 'date') return isoDob;
     const m = isoDob.match(/^(\d{4})-(\d{2})-(\d{2})$/);
     if (!m) return isoDob;
     const ph = (el.getAttribute('placeholder') || '').toLowerCase();
     if (ph.includes('dd-mm-yyyy')) return `${m[3]}-${m[2]}-${m[1]}`;
-    return `${m[3]}/${m[2]}/${m[1]}`; // DD/MM/YYYY default for Indian govt portals
+    return `${m[3]}/${m[2]}/${m[1]}`;
   }
 
   async function setFileInputFromDataUrl(fileInput, docObj) {
@@ -353,6 +346,54 @@
     } catch (_) {}
   }
 
+  // ─── CDP trusted-click bridge (content side) ─────────────────────────────
+  // HTMLElement.click() fires an event with isTrusted === false, which some
+  // Angular listeners ignore. This helper routes the click through
+  // chrome.debugger (background.js) so the browser dispatches real input.
+  // Falls back to .click() if CDP is unavailable (e.g. DevTools already attached).
+  // The same bridge in the other direction types values as trusted keystrokes.
+  async function trustedClickEl(el) {
+    if (!el) return false;
+    const sel = getUniqueSelector(el);
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'TRUSTED_CLICK', selector: sel });
+      if (!res?.ok) {
+        console.warn('[MahakalAutofill] Trusted click failed:', res?.error || 'unknown');
+        return false;
+      }
+      return true;
+    } catch (err) {
+      console.warn('[MahakalAutofill] Trusted click failed:', err?.message || err);
+      return false;
+    } finally {
+      el.removeAttribute('data-mahakal-fill-id');
+    }
+  }
+  // Typing via chrome.debugger: each character is a real key event, so Angular
+  // value accessors see isTrusted === true and validation/masks/filters run.
+  // Falls back to the synthetic path in setControlValue if CDP is unavailable.
+  async function trustedTypeEl(el, text) {
+    if (!el) return false;
+    if (el.readOnly || el.disabled) return false;
+    const payload = String(text ?? '');
+    if (!payload) return false;
+    const sel = getUniqueSelector(el);
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'TRUSTED_TYPE', selector: sel, text: payload });
+      if (!res?.ok) {
+        console.warn('[MahakalAutofill] Trusted typing failed:', res?.error || 'unknown');
+        return false;
+      }
+      return true;
+    } catch (err) {
+      console.warn('[MahakalAutofill] Trusted typing failed:', err?.message || err);
+      return false;
+    } finally {
+      el.removeAttribute('data-mahakal-fill-id');
+    }
+  }
+  // ─────────────────────────────────────────────────────────────────────────
+
   function isCustomCombobox(el) {
     const tag = (el.tagName || '').toLowerCase();
     const role = (el.getAttribute('role') || '').toLowerCase();
@@ -363,6 +404,7 @@
   async function setCustomDropdownValue(el, desiredValue, fieldKey) {
     const target = String(desiredValue || '').trim().toLowerCase();
     if (!target) return false;
+
     const aliasMap = {
       gender: { male: ['male', 'purush'], female: ['female', 'mahila'], other: ['other', 'transgender'] },
       idType: {
@@ -384,8 +426,10 @@
 
     try {
       el.focus();
-      el.click();
+      const openedTrusted = await trustedClickEl(el);
+      if (!openedTrusted) el.click();
       await sleep(180);
+
       const optionNodes = Array.from(
         document.querySelectorAll('mat-option, [role="option"], [role="listbox"] li, .dropdown-menu .dropdown-item, .select2-results__option')
       ).filter(isVisible);
@@ -398,7 +442,8 @@
         });
       }
       if (chosen) {
-        chosen.click();
+        const pickedTrusted = await trustedClickEl(chosen);
+        if (!pickedTrusted) chosen.click();
         await sleep(120);
         highlightElement(el);
         return true;
@@ -423,7 +468,8 @@
       const lbl = getFieldLabelText(el).toLowerCase();
       const val = (el.value || '').toLowerCase();
       if (val === target || lbl.includes(target) || (target === 'male' && val === 'm') || (target === 'female' && val === 'f')) {
-        el.click();
+        const pickedTrusted = await trustedClickEl(el);
+        if (!pickedTrusted) el.click();
         el.checked = true;
         el.dispatchEvent(new Event('change', { bubbles: true }));
         highlightElement(el);
@@ -439,13 +485,26 @@
       isSelect = true;
       const matched = matchSelectOption(el, finalVal, fieldKey);
       if (matched === null) return false;
+      if (el.value === matched) {
+        highlightElement(el);
+        return true;
+      }
       finalVal = matched;
     } else if (fieldKey === 'dob') {
       finalVal = formatDateForInput(finalVal, el);
     }
 
-    // Fast path for Angular 19 (shrimahakaleshwar.mp.gov.in): native prototype setter + InputEvent/change/blur
-    // reaches Zone.js & Reactive Forms synchronously in <1ms with ZERO chrome.scripting.executeScript IPC round-trips!
+    // Trusted typing first: real keystrokes so the framework accepts the value.
+    // Verify afterwards because masks/date widgets may reformat the text.
+    if (!isSelect && el.tagName !== 'SELECT' && el.type !== 'file') {
+      const typed = await trustedTypeEl(el, finalVal);
+      const actual = el.isContentEditable ? cleanText(el.textContent) : String(el.value ?? '');
+      if (typed && actual === finalVal) {
+        highlightElement(el);
+        return true;
+      }
+    }
+
     const isModernAngular = Boolean(document.querySelector('app-root, [ng-version]'));
     let mainApplied = false;
     if (!isModernAngular) {
@@ -465,21 +524,54 @@
     if (!mainApplied) {
       try {
         el.focus();
-        const proto = el.tagName === 'TEXTAREA'
-          ? HTMLTextAreaElement.prototype
-          : el.tagName === 'SELECT'
-            ? HTMLSelectElement.prototype
-            : HTMLInputElement.prototype;
-        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-        if (setter) setter.call(el, finalVal);
-        else el.value = finalVal;
-        try {
-          el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: String(finalVal) }));
-        } catch (_) {
+
+        if (isSelect && el.tagName === 'SELECT') {
+          const opts = Array.from(el.options || []);
+          const idx = opts.findIndex((o) => o.value === finalVal);
+          if (idx >= 0) {
+            opts[idx].selected = true;
+            el.selectedIndex = idx;
+          }
+          const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')?.set;
+          if (setter) setter.call(el, finalVal);
+          else el.value = finalVal;
           el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          el.dispatchEvent(new Event('blur', { bubbles: true }));
+        } else {
+          let insertedNatively = false;
+          const isTextEditable =
+            el.tagName === 'TEXTAREA' ||
+            (el.tagName === 'INPUT' &&
+              !/^(date|time|month|week|color|range|checkbox|radio|file)$/i.test(el.type || 'text') &&
+              !(el.type === 'number' && el.value !== ''));
+
+          if (isTextEditable && typeof document.execCommand === 'function') {
+            try {
+              if (typeof el.select === 'function') el.select();
+              const ok = document.execCommand('insertText', false, finalVal);
+              if (ok && String(el.value) === finalVal) {
+                insertedNatively = true;
+              }
+            } catch (_) {}
+          }
+
+          if (!insertedNatively) {
+            const proto = el.tagName === 'TEXTAREA'
+              ? HTMLTextAreaElement.prototype
+              : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+            if (setter) setter.call(el, finalVal);
+            else el.value = finalVal;
+            try {
+              el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: String(finalVal) }));
+            } catch (_) {
+              el.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          el.dispatchEvent(new Event('blur', { bubbles: true }));
         }
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        el.dispatchEvent(new Event('blur', { bubbles: true }));
       } catch (_) {}
     }
 
@@ -490,13 +582,15 @@
   function queryAllInteractiveControls(root) {
     return Array.from(
       root.querySelectorAll('input, select, textarea, mat-select, [role="combobox"], [aria-haspopup="listbox"]')
-    ).filter((el) => isVisible(el) && !String(el.id || '').startsWith('rp-'));
+    ).filter(
+      (el) =>
+        isVisible(el) &&
+        !String(el.id || '').startsWith('rp-') &&
+        !String(el.id || '').startsWith('mkTimer') &&
+        !el.closest('#mahakal-countdown-widget')
+    );
   }
 
-  /**
-   * Detects repeating devotee rows (table rows, Bootstrap/Angular Material .row / [formarrayname] rows,
-   * cards, or flat indexed inputs like name_0 / name_1).
-   */
   function detectDevoteeControlGroups() {
     const devoteeFieldKeys = new Set(['name', 'age', 'dob', 'gender', 'idType', 'idNumber', 'photoFile', 'idScanFile', 'relation', 'fatherName']);
 
@@ -536,7 +630,6 @@
       }
     }
 
-    // Fallback: Flat indexed form inputs without row wrappers (e.g. name_0, age_0, name_1, age_1)
     const allControls = queryAllInteractiveControls(document.body);
     const byIndex = new Map();
     for (const el of allControls) {
@@ -558,8 +651,6 @@
       return indexedGroups;
     }
 
-    // Fallback 2 (Angular 19 AOT production builds where id="" and name="" on all repeating rows):
-    // Split controls sequentially whenever multiple "name" inputs appear in DOM order!
     const nameIndices = [];
     for (let i = 0; i < allControls.length; i++) {
       if (classifyField(allControls[i]) === 'name') nameIndices.push(i);
@@ -601,8 +692,6 @@
       idScanFile: devotee.idScan,
     };
 
-    // Order photoFile FIRST (so /add_image HTTP uploads fly immediately in parallel at t=0ms!),
-    // then idType BEFORE idNumber (so Angular's idType change reset runs before idNumber is populated).
     const fieldRank = (el) => {
       const k = classifyField(el);
       if (k === 'photoFile') return 0;
@@ -621,8 +710,6 @@
       if (!key || !(key in map) || !map[key]) continue;
       if (el.type === 'radio' && el.name && filledRadioNames.has(el.name)) continue;
 
-      // On Tatkal/Advance Bhasma, Sandhya & Shayan Aarti, /id_proof_types and /relations load asynchronously in ngOnInit.
-      // Wait briefly if options haven't populated yet during 8 AM / 12 PM / 4 PM rush!
       if ((key === 'idType' || key === 'relation') && el.tagName === 'SELECT') {
         const deadline = Date.now() + 2000;
         while (Date.now() < deadline && matchSelectOption(el, map[key], key) === null) {
@@ -663,7 +750,6 @@
     const deferredStateSelects = [];
     const deferredCitySelects = [];
 
-    // Pass 1: Fill country first, then non-cascading fields (deferring cascading Country->State & State->City selects)
     const priority = { country: 1, state: 2, mobile: 3, email: 4, gotra: 5, address: 6, pincode: 7, city: 8 };
     const ordered = [...controls].sort((a, b) => (priority[classifyField(a)] || 99) - (priority[classifyField(b)] || 99));
 
@@ -672,7 +758,6 @@
       if (!key || !(key in map) || !map[key]) continue;
 
       if (key === 'country' && el.tagName === 'SELECT') {
-        // Dharmshala loads /countries asynchronously on ngOnInit
         const deadline = Date.now() + 1000;
         while (Date.now() < deadline && matchSelectOption(el, map.country, 'country') === null) {
           await sleep(100);
@@ -703,7 +788,6 @@
       }
     }
 
-    // Pass 2: Wait up to 1500ms for cascading Country -> State dropdown options to populate (e.g. Dharmshala /states?country_id=1)
     for (const stateEl of deferredStateSelects) {
       const deadline = Date.now() + 1500;
       while (Date.now() < deadline) {
@@ -716,7 +800,6 @@
       }
     }
 
-    // Pass 3: Wait up to 1200ms for cascading State -> District/City dropdown options to populate via AJAX
     for (const cityEl of deferredCitySelects) {
       const deadline = Date.now() + 1200;
       while (Date.now() < deadline) {
@@ -727,14 +810,10 @@
         count++;
       }
     }
+
     return count;
   }
 
-  /**
-   * Step 1 on Shri Mahakaleshwar Sheeghra Darshan (/services/slot-booking?type=sheeghra-darshan):
-   * Sets "Number of Persons" (Angular 19 `no_of_persons` -> `generateVisitorsRows()`) FIRST
-   * so the portal generates the exact matching number of visitor FormGroup rows!
-   */
   async function setNumberOfPersonsOnPage(personCount) {
     const count = Math.min(6, Math.max(1, parseInt(personCount, 10) || 1));
     const controls = queryAllInteractiveControls(document.body);
@@ -754,9 +833,8 @@
         break;
       }
     }
-
     if (!targetEl) return false;
-    // Dynamically clamp to the portal <select>'s real max option (e.g. 5 on Tatkal/Sandhya/Shayan, 6 on Sheeghra)
+
     let effectiveCount = count;
     if (targetEl.tagName === 'SELECT') {
       const numericOpts = Array.from(targetEl.options)
@@ -767,9 +845,9 @@
         effectiveCount = Math.min(effectiveCount, portalMax);
       }
     }
+
     const ok = await setControlValue(targetEl, String(effectiveCount), 'persons');
     if (ok) {
-      // Poll briefly until Angular 19 renders all expected visitor rows (typically 16-40ms)
       const deadline = Date.now() + 450;
       while (Date.now() < deadline) {
         if (detectDevoteeControlGroups().length >= effectiveCount) break;
@@ -779,10 +857,6 @@
     return ok ? effectiveCount : false;
   }
 
-  /**
-   * Selects a matching AVAILABLE Sheeghra Darshan slot card (e.g. "Slot 06:00 AM To 07:00 AM")
-   * ONLY when the card shows AVAILABLE (never clicks Inactive / Full / 0 Available / Not Available / .disabled slots).
-   */
   async function selectAvailableSlotCardOnPage(preferredSlot, allowFirstFallback = false) {
     const targetNorm = cleanText(preferredSlot).toLowerCase().replace(/^slot\s+/i, '');
     if (!targetNorm && !allowFirstFallback) return null;
@@ -797,7 +871,6 @@
       return !/\b0\s*available\b|\bnot\s*available\b|inactive|sold\s*out|unavailable/i.test(lower);
     };
 
-    // Prioritize exact portal .slot-card containers first (avoids picking inner .slot-available when count >= 10000)
     const directSlotCards = Array.from(document.querySelectorAll('.slot-card')).filter(isBookableCard);
     let leafAll = directSlotCards;
     if (leafAll.length === 0) {
@@ -817,8 +890,11 @@
     if (!chosen) return null;
 
     try {
-      chosen.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      chosen.click();
+      // 'instant' (vs 'smooth'): CDP needs settled scroll coords. Smooth scroll is
+      // still animating 50ms later -> getBoundingClientRect returns stale coords.
+      chosen.scrollIntoView({ behavior: 'instant', block: 'center' });
+      const trusted = await trustedClickEl(chosen);
+      if (!trusted) chosen.click(); // fallback if CDP unavailable / DevTools attached
       highlightElement(chosen);
       await sleep(160);
       return preferredSlot || cleanText(chosen.textContent).slice(0, 40);
@@ -855,10 +931,9 @@
   }
 
   async function waitForUploadsAndClickContinue(timeoutMs = 15000, expectedPhotoCount = 0) {
-    // Minimal initial pause (80ms) for Angular FileReader + /add_image requests to fire; then poll every 50ms!
     await sleep(expectedPhotoCount > 0 ? 80 : 40);
-    const deadline = Date.now() + timeoutMs;
 
+    const deadline = Date.now() + timeoutMs;
     const findContinueBtn = () =>
       Array.from(
         document.querySelectorAll('button[type="submit"][name="send"], form button[type="submit"], button.btn-primary, button.btn-continue')
@@ -878,8 +953,6 @@
     };
 
     const areRequiredSelectsFilled = () => {
-      // Tatkal Bhasma initializes relationship_id to 0 with Validators.required (which Angular treats as truthy/valid!),
-      // so verify no visible required visitor <select> is still sitting on "Select" / 0 / empty before clicking Continue!
       const selects = Array.from(
         document.querySelectorAll('.visitor_row select[formcontrolname="relationship_id"], .visitor_row select[formcontrolname="id_proof_type_id"], .visitor_row select[formcontrolname="gender"]')
       ).filter(isVisible);
@@ -907,6 +980,7 @@
       if (quotaDrop) {
         return { clicked: false, reason: `Portal quota check failed: "${quotaDrop}" — try fewer devotees.` };
       }
+
       const loaderActive = Boolean(document.querySelector('.global-loader-overlay'));
       const allImagesUploaded = areAllPhotosReady();
       const selectsOk = areRequiredSelectsFilled();
@@ -915,22 +989,27 @@
       if (!loaderActive && allImagesUploaded && selectsOk && submitBtn && !submitBtn.disabled) {
         submitBtn.scrollIntoView({ behavior: 'instant', block: 'center' });
         await sleep(30);
-        // Re-check once after brief settle in case a parallel /add_image or /check_aarti_quota toggled state
-        if (!document.querySelector('.global-loader-overlay') && areAllPhotosReady() && areRequiredSelectsFilled() && !submitBtn.disabled) {
-          submitBtn.click();
+        const freshBtn = findContinueBtn();
+        if (!document.querySelector('.global-loader-overlay') && areAllPhotosReady() && areRequiredSelectsFilled() && freshBtn && !freshBtn.disabled) {
+          // ─── CDP trusted click (isTrusted=true), fallback to synthetic ───
+          const trusted = await trustedClickEl(freshBtn);
+          if (!trusted) freshBtn.click();
+          // ─────────────────────────────────────────────────────────────────
           return { clicked: true };
         }
       }
-
       await sleep(50);
     }
 
-    // Never click Continue if photos are still uploading or required selects are unselected
     const finalBtn = findContinueBtn();
     if (!document.querySelector('.global-loader-overlay') && areAllPhotosReady() && areRequiredSelectsFilled() && finalBtn && !finalBtn.disabled) {
-      finalBtn.click();
+      // ─── CDP trusted click (isTrusted=true), fallback to synthetic ───
+      const trusted = await trustedClickEl(finalBtn);
+      if (!trusted) finalBtn.click();
+      // ─────────────────────────────────────────────────────────────────
       return { clicked: true };
     }
+
     return {
       clicked: false,
       reason: expectedPhotoCount > 0 && !areAllPhotosReady()
@@ -1019,11 +1098,8 @@
           const devotees = Array.isArray(msg.devotees) ? msg.devotees : [];
           const personCount = msg.personCount || devotees.length || 1;
 
-          // STEP 1 (Sheeghra Darshan / Slot Booking): Set Number of Persons FIRST so Angular generates N visitor rows
           const personsSet = await setNumberOfPersonsOnPage(personCount);
 
-          // On Sandhya/Shayan Aarti, changing no_of_persons triggers POST /check_aarti_quota; if quota is insufficient,
-          // Angular destroys <form> and renders .alert-danger ("Quota not available..."). Detect this immediately!
           if (!document.querySelector('form')) {
             for (const el of document.querySelectorAll('.alert-danger, .global-alert.alert-error')) {
               if (!isVisible(el)) continue;
@@ -1036,14 +1112,12 @@
             }
           }
 
-          // STEP 2: Only select a Sheeghra time slot card on Sheeghra / slot-booking screens (never leak cached slot to Aarti/Dharmshala)
           const isSheeghraSlotScreen =
             msg.bookingMode === 'sheeghra_darshan' || /slot-booking/i.test(location.pathname);
           const selectedSlot = isSheeghraSlotScreen
             ? await selectAvailableSlotCardOnPage(msg.preferredSlot || '', msg.bookingMode === 'sheeghra_darshan')
             : null;
 
-          // STEP 3: Fill generated visitor rows + contact/address details
           const groups = detectDevoteeControlGroups();
           let filledCount = 0;
           let filledDevotees = 0;
@@ -1051,6 +1125,7 @@
 
           const countToFill = Math.min(devotees.length, groups.length);
           const hasCombobox = groups.slice(0, countToFill).some((g) => g.some(isCustomCombobox));
+
           if (hasCombobox) {
             for (let i = 0; i < countToFill; i++) {
               const res = await fillDevoteeIntoControls(groups[i], devotees[i]);
@@ -1125,10 +1200,10 @@
             const uploadTimeoutMs = expectedPhotoCount > 1 ? 30000 : expectedPhotoCount === 1 ? 20000 : 15000;
             continueResult = await waitForUploadsAndClickContinue(uploadTimeoutMs, expectedPhotoCount);
           }
-
           const continueNote = continueResult
             ? (continueResult.clicked ? ' → Clicked Continue!' : ` (${continueResult.reason})`)
             : ' Verify & click Continue.';
+
           const summary = `${prefix}Filled ${filledDevotees} devotee(s) + ${contactFilled} contact field(s)${skippedNote}.${continueNote}`;
           showPageToast(summary);
           return sendResponse({
