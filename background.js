@@ -35,28 +35,94 @@ function _cdpDetach(tabId) {
   });
 }
 
+// A fill run can touch dozens of fields; attaching/detaching for each one makes
+// Chrome's "is debugging this browser" bar strobe and adds attach latency. While
+// a run holds the session (CDP_BEGIN..CDP_END) every trusted action reuses it and
+// only the first call attaches.
+const _cdpHolds = new Map(); // tabId -> { timer, deadline }
+const CDP_HOLD_MAX_MS = 120000; // safety cap: never hold a session longer than this
+
+function _cdpHeld(tabId) {
+  const hold = _cdpHolds.get(tabId);
+  return Boolean(hold) && Date.now() <= hold.deadline;
+}
+
+function _dropCdpHold(tabId) {
+  const hold = _cdpHolds.get(tabId);
+  if (!hold) return;
+  clearTimeout(hold.timer);
+  _cdpHolds.delete(tabId);
+}
+
+function _enqueueCdp(tabId, fn) {
+  const prev = _cdpChains.get(tabId) ?? Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  _cdpChains.set(tabId, run.catch(() => {}));
+  return run;
+}
+
 function _withCdp(tabId, fn) {
   if (!chrome.debugger) throw new Error('debugger permission unavailable');
-  const prev = _cdpChains.get(tabId) ?? Promise.resolve();
-  const run = prev.catch(() => {}).then(async () => {
+  return _enqueueCdp(tabId, async () => {
     let didAttach = false;
-    try {
-      await _cdpAttach(tabId);
-      didAttach = true;
-    } catch (e) {
-      // DevTools already attached — can't share the session. Signal caller to fall back.
-      throw new Error(`CDP attach failed: ${e.message}`);
+    if (_cdpHeld(tabId)) {
+      // Reuse the held session unless it silently went away (navigation, DevTools).
+      try {
+        await _cdpSend(tabId, 'Runtime.evaluate', { expression: '1', returnByValue: true });
+      } catch (_) {
+        _dropCdpHold(tabId);
+      }
+    }
+    if (!_cdpHeld(tabId)) {
+      try {
+        await _cdpAttach(tabId);
+        didAttach = true;
+      } catch (e) {
+        // DevTools already attached — can't share the session. Signal caller to fall back.
+        throw new Error(`CDP attach failed: ${e.message}`);
+      }
     }
     try {
       await _cdpSend(tabId, 'DOM.enable').catch(() => {});
       await _cdpSend(tabId, 'Runtime.enable').catch(() => {});
       return await fn();
     } finally {
-      if (didAttach) await _cdpDetach(tabId);
+      if (didAttach && !_cdpHeld(tabId)) await _cdpDetach(tabId);
     }
   });
-  _cdpChains.set(tabId, run.catch(() => {}));
-  return run;
+}
+
+// Opens one debugger session for a whole fill run (all fields reuse it).
+async function cdpBeginHold(tabId) {
+  return _enqueueCdp(tabId, async () => {
+    if (_cdpHeld(tabId)) return true;
+    _dropCdpHold(tabId);
+    try {
+      await _cdpAttach(tabId);
+    } catch (e) {
+      // DevTools (or another client) holds the tab — stay on the per-call path.
+      throw new Error(`CDP attach failed: ${e.message}`);
+    }
+    const hold = { deadline: 0, timer: null };
+    hold.deadline = Date.now() + CDP_HOLD_MAX_MS;
+    hold.timer = setTimeout(() => {
+      cdpEndHold(tabId).catch(() => {});
+    }, CDP_HOLD_MAX_MS);
+    _cdpHolds.set(tabId, hold);
+    await _cdpSend(tabId, 'DOM.enable').catch(() => {});
+    await _cdpSend(tabId, 'Runtime.enable').catch(() => {});
+    return true;
+  });
+}
+
+// Closes the run's session (also the safety-net path when the cap fires).
+function cdpEndHold(tabId) {
+  const wasHeld = _cdpHolds.has(tabId);
+  _dropCdpHold(tabId);
+  if (!wasHeld) return Promise.resolve();
+  return _enqueueCdp(tabId, async () => {
+    await _cdpDetach(tabId);
+  });
 }
 
 // A native <select> can only change through real user input: assigning .value and
@@ -1845,6 +1911,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   tabEvalGeneration.delete(tabId);
   autoFilledLoadKeys.delete(tabId);
   autoFilledBanners.delete(tabId);
+  _dropCdpHold(tabId); // a closed tab can't be detached
   _cdpChains.delete(tabId); // release per-tab CDP serialize chain
   const watcher = await getWatcher();
   if (watcher.tabId === tabId) {
@@ -1975,6 +2042,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!tabId) return sendResponse({ ok: false, error: 'no_sender_tab' });
       try {
         await trustedType(tabId, msg.selector, msg.text, { mode: msg.mode });
+        sendResponse({ ok: true });
+      } catch (e) {
+        sendResponse({ ok: false, error: e?.message || String(e) });
+      }
+    })();
+    return true;
+  }
+  // ───────────────────────────────────────────────────────────────────────
+
+  // ─── CDP session hold for one whole fill run ─────────────────────────
+  if (msg.type === 'CDP_BEGIN' || msg.type === 'CDP_END') {
+    (async () => {
+      const tabId = sender?.tab?.id;
+      if (!tabId) return sendResponse({ ok: false, error: 'no_sender_tab' });
+      try {
+        if (msg.type === 'CDP_BEGIN') await cdpBeginHold(tabId);
+        else await cdpEndHold(tabId);
         sendResponse({ ok: true });
       } catch (e) {
         sendResponse({ ok: false, error: e?.message || String(e) });

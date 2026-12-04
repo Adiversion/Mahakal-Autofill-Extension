@@ -412,6 +412,23 @@
       el.removeAttribute('data-mahakal-fill-id');
     }
   }
+  // Hold ONE debugger session for the whole fill run: Chrome's "is debugging
+  // this browser" bar then appears once instead of strobing per field, and each
+  // trusted action reuses that session instead of re-attaching.
+  async function beginTrustedSession() {
+    try {
+      const res = await chrome.runtime.sendMessage({ type: 'CDP_BEGIN' });
+      return Boolean(res?.ok);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function endTrustedSession() {
+    try {
+      chrome.runtime.sendMessage({ type: 'CDP_END' }).catch(() => {});
+    } catch (_) {}
+  }
   // ─────────────────────────────────────────────────────────────────────────
 
   function isCustomCombobox(el) {
@@ -1074,6 +1091,13 @@
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     (async () => {
+      // Fill runs hold the debugger session open for their whole duration.
+      const holdsSession =
+        msg?.action === 'FILL_BOOKING_FORM' ||
+        msg?.action === 'FILL_SINGLE_DEVOTEE' ||
+        msg?.action === 'FILL_CONTACT_ONLY' ||
+        msg?.action === 'FILL_MOBILE_ONLY';
+      const sessionHeld = holdsSession ? await beginTrustedSession() : false;
       try {
         if (!msg || !msg.action) {
           return sendResponse({ ok: false, error: 'Unknown action.' });
@@ -1252,6 +1276,8 @@
         sendResponse({ ok: false, error: `Unsupported action: ${msg.action}` });
       } catch (err) {
         sendResponse({ ok: false, error: err?.message || 'Autofill encountered an error.' });
+      } finally {
+        if (sessionHeld) endTrustedSession();
       }
     })();
     return true;
